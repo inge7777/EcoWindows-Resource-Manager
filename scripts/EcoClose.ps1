@@ -2,7 +2,8 @@
 # Only use with applications whose root process owns the entire session.
 param(
  [Parameter(Mandatory=$true)][string]$Exe,
- [ValidateRange(5,120)][int]$GraceSeconds=20
+ [ValidateRange(5,120)][int]$GraceSeconds=20,
+ [switch]$CloseResidual
 )
 $ErrorActionPreference='Stop'
 $Exe=(Resolve-Path -LiteralPath $Exe).ProviderPath
@@ -57,27 +58,34 @@ namespace EcoClose {
  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
  static void Check(bool ok) { if(!ok) throw new Win32Exception(Marshal.GetLastWin32Error()); }
  static uint Active(IntPtr j) { Accounting a; Check(QueryInformationJobObject(j,1,out a,(uint)Marshal.SizeOf(typeof(Accounting)),IntPtr.Zero)); return a.ActiveProcesses; }
- public static void Run(string exe,int grace) {
+ public static void Run(string exe,int grace,bool closeResidual) {
  IntPtr j=CreateJobObject(IntPtr.Zero,null); Check(j!=IntPtr.Zero);
- ProcessInfo p=new ProcessInfo(); bool assigned=false;
+ ProcessInfo p=new ProcessInfo(); bool assigned=false; bool resumed=false;
  try {
  // Deliberately no kill-on-close: a launcher crash must not destroy unsaved documents.
  Startup s=new Startup(); s.cb=(uint)Marshal.SizeOf(typeof(Startup));
  Check(CreateProcess(exe,new StringBuilder("\""+exe+"\""),IntPtr.Zero,IntPtr.Zero,false,4,IntPtr.Zero,System.IO.Path.GetDirectoryName(exe),ref s,out p));
  Check(AssignProcessToJobObject(j,p.process)); assigned=true;
- Check(ResumeThread(p.thread)!=0xffffffff);
+ Check(ResumeThread(p.thread)!=0xffffffff); resumed=true;
  uint w=WaitForSingleObject(p.process,0xffffffff); Check(w==0);
  // Root exit is not always equivalent to application exit. Allow descendants to finish.
  DateTime until=DateTime.UtcNow.AddSeconds(grace);
  while(Active(j)>0 && DateTime.UtcNow<until) Thread.Sleep(500);
  if(Active(j)>0) {
  // Do not terminate a child which may own an active document or window.
+ if(closeResidual) {
+ Check(TerminateJobObject(j,1));
+ DateTime deadline=DateTime.UtcNow.AddSeconds(10);
+ while(Active(j)>0 && DateTime.UtcNow<deadline) Thread.Sleep(200);
+ if(Active(j)>0) throw new InvalidOperationException("Residual processes did not exit.");
+ } else {
  Console.WriteLine("Residual job processes: "+Active(j)+". Waiting for safe natural exit; no forced termination.");
  while(Active(j)>0) Thread.Sleep(2000);
  }
+ }
  Console.WriteLine("EcoClose: 0 managed processes.");
  } finally {
- if(!assigned && p.process!=IntPtr.Zero) TerminateProcess(p.process,1);
+ if(!resumed && p.process!=IntPtr.Zero) TerminateProcess(p.process,1);
  if(p.thread!=IntPtr.Zero) CloseHandle(p.thread);
  if(p.process!=IntPtr.Zero) CloseHandle(p.process);
  CloseHandle(j);
@@ -87,4 +95,4 @@ namespace EcoClose {
 }
 '@
 }
-[EcoClose.Session]::Run($Exe,$GraceSeconds)
+[EcoClose.Session]::Run($Exe,$GraceSeconds,[bool]$CloseResidual)
