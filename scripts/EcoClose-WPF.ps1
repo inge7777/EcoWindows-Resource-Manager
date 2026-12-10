@@ -5,7 +5,7 @@ try {
 $xaml=Join-Path $PSScriptRoot 'EcoClose-Suite.xaml'
 $reader=New-Object System.Xml.XmlNodeReader ([xml](Get-Content -LiteralPath $xaml -Raw -Encoding UTF8))
 try {$w=[Windows.Markup.XamlReader]::Load($reader)}finally{$reader.Close()}
-$names='Ram','Total','Delta','Clock','Protected','Closed','Pending','MemoryGauge','Percent','Log','Sweep','BrandImage','BrandFallback','Dashboard','CloseModule','Monitor','Clean','Tools','Settings','Analyze','Optimize','Processes','TaskManager','Exit','MotionToggle','MinimizeWindow','MaximizeWindow','CloseWindow','WaveMotion'
+$names='Ram','Total','Delta','Clock','Protected','Closed','Pending','MemoryGauge','Percent','Log','Sweep','BrandImage','BrandFallback','Dashboard','CloseModule','Monitor','Clean','Tools','Settings','Analyze','Optimize','Processes','TaskManager','Exit','MotionToggle','MinimizeWindow','MaximizeWindow','CloseWindow','WaveMotion','FooterMotion','GaugeNeedle'
 foreach($n in $names){Set-Variable -Name $n -Value $w.FindName($n)}
 # Decode PNG directly rather than Icon.ToBitmap, which corrupted the previous logo.
 $root=Split-Path -Parent $PSScriptRoot
@@ -23,6 +23,8 @@ $w.MaxHeight=[Windows.SystemParameters]::WorkArea.Height
 $w.Width=[math]::Min($w.Width,$w.MaxWidth)
 $w.Height=[math]::Min($w.Height,$w.MaxHeight)
 function Write-Log([string]$message,[string]$color='#E5F3FF'){
+    if($message -match '^CERRADO Y VERIFICADO'){$message=([char]0x2713)+'  '+$message;$color='#62F293'}
+    elseif($message -match '^OMITIDO|Cierre no confirmado|Operacion cancelada'){$message=([char]0x26A0)+'  '+$message;$color='#FFD28A'}
     $p=New-Object Windows.Documents.Paragraph
     $p.Margin=New-Object Windows.Thickness(0,2,0,2)
     $run=New-Object Windows.Documents.Run($message)
@@ -52,7 +54,24 @@ function Snapshot{
     $m=Metrics
     $Ram.Text=('{0:N2} GiB' -f $m.RAM);$Total.Text=[string]$m.Count
     $Clock.Text=Get-Date -Format HH:mm:ss
-    $MemoryGauge.Value=[math]::Max(0,[math]::Min(100,$m.Percent))
+    $target=[math]::Max(0,[math]::Min(100,$m.Percent))
+    $old=$MemoryGauge.Value
+    $angle=$GaugeNeedle.Angle
+    $MemoryGauge.BeginAnimation([Windows.Controls.Primitives.RangeBase]::ValueProperty,$null)
+    $GaugeNeedle.BeginAnimation([Windows.Media.RotateTransform]::AngleProperty,$null)
+    $MemoryGauge.Value=$target
+    $GaugeNeedle.Angle=-90+1.8*$target
+    if($script:motionEnabled -and $w.IsActive){
+        $ramp=New-Object Windows.Media.Animation.DoubleAnimation
+        $ramp.From=$old;$ramp.To=$target
+        $ramp.Duration=[Windows.Duration]::new([TimeSpan]::FromMilliseconds(550))
+        $ramp.FillBehavior='Stop'
+        $MemoryGauge.BeginAnimation([Windows.Controls.Primitives.RangeBase]::ValueProperty,$ramp)
+        $needle=New-Object Windows.Media.Animation.DoubleAnimation
+        $needle.From=$angle;$needle.To=$GaugeNeedle.Angle
+        $needle.Duration=$ramp.Duration;$needle.FillBehavior='Stop'
+        $GaugeNeedle.BeginAnimation([Windows.Media.RotateTransform]::AngleProperty,$needle)
+    }
     $Percent.Text=('{0:N1}% disponible' -f $m.Percent)
     $all=@(Get-Process)
     $session=(Get-Process -Id $PID).SessionId
@@ -130,17 +149,24 @@ function Run-Action([scriptblock]$action){
     $script:busy=$true
     $script:pendingAction=$action
     $Sweep.IsIndeterminate=$true
+    if(!$script:motionEnabled){$script:sweepTimer.Interval=[TimeSpan]::FromMilliseconds(1);$Sweep.IsIndeterminate=$false}else{$script:sweepTimer.Interval=[TimeSpan]::FromMilliseconds(350)}
     $script:sweepTimer.Start()
 }
-$Analyze.Add_Click({Run-Action {AnalyzeNow}})
-$Dashboard.Add_Click({Run-Action {AnalyzeNow}})
+function Select-Module($selected){
+    foreach($b in @($Dashboard,$CloseModule,$Monitor,$Clean,$Tools,$Settings)){
+        $b.Background=$w.FindResource('ButtonBrush')
+    }
+    $selected.Background=$w.FindResource('Primary')
+}
+$Analyze.Add_Click({Select-Module $Dashboard;Run-Action {AnalyzeNow}})
+$Dashboard.Add_Click({if(!$script:busy){Select-Module $Dashboard;Run-Action {AnalyzeNow}}})
 $Optimize.Add_Click({Run-Action {OptimizeNow}})
-$Clean.Add_Click({Run-Action {OptimizeNow}})
+$Clean.Add_Click({if(!$script:busy){Select-Module $Clean;Run-Action {OptimizeNow}}})
 $Processes.Add_Click({Run-Action {Inventory}})
-$Tools.Add_Click({Run-Action {Inventory}})
-$Monitor.Add_Click({Run-Action {AnalyzeNow}})
-$CloseModule.Add_Click({if($script:busy){return};$Log.Document.Blocks.Clear();Write-Log 'EcoClose: lanzador Rust exclusivo, configuracion individual. No es un terminador global.';Snapshot})
-$Settings.Add_Click({if($script:busy){return};$Log.Document.Blocks.Clear();Write-Log 'Modo seguro. Sin servicios residentes ni inicio automatico. No modifica bateria ni seguridad.';Write-Log ('Informes: '+(Join-Path $env:LOCALAPPDATA 'EcoClose\Logs'))})
+$Tools.Add_Click({if(!$script:busy){Select-Module $Tools;Run-Action {Inventory}}})
+$Monitor.Add_Click({if(!$script:busy){Select-Module $Monitor;Run-Action {AnalyzeNow}}})
+$CloseModule.Add_Click({if($script:busy){return};Select-Module $CloseModule;$Log.Document.Blocks.Clear();Write-Log 'EcoClose: lanzador Rust exclusivo, configuracion individual. No es un terminador global.';Snapshot})
+$Settings.Add_Click({if($script:busy){return};Select-Module $Settings;$Log.Document.Blocks.Clear();Write-Log 'Modo seguro. Sin servicios residentes ni inicio automatico. No modifica bateria ni seguridad.';Write-Log ('Informes: '+(Join-Path $env:LOCALAPPDATA 'EcoClose\Logs'))})
 $TaskManager.Add_Click({Start-Process "$env:windir\System32\taskmgr.exe"})
 $Exit.Add_Click({if(!$script:busy){$w.Close()}})
 $w.Add_Closing({param($sender,$e) if($script:busy){$e.Cancel=$true}})
@@ -148,8 +174,7 @@ $w.Add_Closing({param($sender,$e) if($script:busy){$e.Cancel=$true}})
 $script:motionEnabled=[Windows.SystemParameters]::ClientAreaAnimation
 function Update-Motion {
     $running=$script:motionEnabled -and $w.IsActive -and $w.WindowState -ne 'Minimized'
-    $WaveMotion.BeginAnimation([Windows.Media.TranslateTransform]::XProperty,$null)
-    $WaveMotion.X=-1
+    foreach($t in @($WaveMotion,$FooterMotion)){$t.BeginAnimation([Windows.Media.TranslateTransform]::XProperty,$null);$t.X=-1}
     if($running){
         $anim=New-Object Windows.Media.Animation.DoubleAnimation
         $anim.From=-1; $anim.To=1
@@ -158,6 +183,10 @@ function Update-Motion {
         $anim.AutoReverse=$true
         [Windows.Media.Animation.Timeline]::SetDesiredFrameRate($anim,24)
         $WaveMotion.BeginAnimation([Windows.Media.TranslateTransform]::XProperty,$anim)
+        $footerAnim=$anim.Clone()
+        $footerAnim.From=1;$footerAnim.To=-1
+        $footerAnim.Duration=[Windows.Duration]::new([TimeSpan]::FromSeconds(7))
+        $FooterMotion.BeginAnimation([Windows.Media.TranslateTransform]::XProperty,$footerAnim)
     }
     $MotionToggle.Content=if($script:motionEnabled){'Movimiento: SI'}else{'Movimiento: NO'}
 }
@@ -168,7 +197,17 @@ $CloseWindow.Add_Click({if(!$script:busy){$w.Close()}})
 $w.Add_Activated({Update-Motion})
 $w.Add_Deactivated({Update-Motion})
 $w.Add_StateChanged({Update-Motion})
-$w.Add_Closed({$WaveMotion.BeginAnimation([Windows.Media.TranslateTransform]::XProperty,$null);$script:sweepTimer.Stop()})
-$w.Add_ContentRendered({Update-Motion;Run-Action {AnalyzeNow}})
+$w.Add_Closed({foreach($t in @($WaveMotion,$FooterMotion)){$t.BeginAnimation([Windows.Media.TranslateTransform]::XProperty,$null)};$script:sweepTimer.Stop()})
+$w.Add_ContentRendered({
+    Update-Motion
+    if($script:motionEnabled){
+        $fade=New-Object Windows.Media.Animation.DoubleAnimation
+        $fade.From=.65;$fade.To=1
+        $fade.Duration=[Windows.Duration]::new([TimeSpan]::FromMilliseconds(300))
+        $fade.FillBehavior='Stop'
+        $w.BeginAnimation([Windows.UIElement]::OpacityProperty,$fade)
+    }
+    Run-Action {AnalyzeNow}
+})
 [void]$w.ShowDialog()
 }catch{[void][Windows.MessageBox]::Show($_.Exception.Message,'EcoClose - Error');exit 1}
