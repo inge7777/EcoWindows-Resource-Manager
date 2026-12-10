@@ -9,7 +9,7 @@ $names='Ram','Total','Delta','Clock','Protected','Closed','Pending','MemoryGauge
 foreach($n in $names){Set-Variable -Name $n -Value $w.FindName($n)}
 # Decode PNG directly rather than Icon.ToBitmap, which corrupted the previous logo.
 $root=Split-Path -Parent $PSScriptRoot
-foreach($path in @((Join-Path $root 'assets\EcoClose.png'),(Join-Path $PSScriptRoot 'EcoClose.png'),(Join-Path $root 'assets\EcoClose.ico'),(Join-Path $PSScriptRoot 'EcoClose.ico'))){
+foreach($path in @((Join-Path $root 'assets\EcoClose.png'),(Join-Path $PSScriptRoot 'EcoClose.png'))){
     if(Test-Path -LiteralPath $path){
         try{
             $b=New-Object Windows.Media.Imaging.BitmapImage
@@ -27,6 +27,7 @@ function Write-Log([string]$message,[string]$color='#E5F3FF'){
     $p.Margin=New-Object Windows.Thickness(0,2,0,2)
     $run=New-Object Windows.Documents.Run($message)
     $run.Foreground=[Windows.Media.BrushConverter]::new().ConvertFromString($color)
+    if($color -eq '#29F0F4'){$run.FontSize=16;$run.FontWeight=[Windows.FontWeights]::SemiBold;$p.Margin=New-Object Windows.Thickness(0,8,0,4)}
     $p.Inlines.Add($run);$Log.Document.Blocks.Add($p);$Log.ScrollToEnd()
 }
 function Metrics{
@@ -138,8 +139,8 @@ $Clean.Add_Click({Run-Action {OptimizeNow}})
 $Processes.Add_Click({Run-Action {Inventory}})
 $Tools.Add_Click({Run-Action {Inventory}})
 $Monitor.Add_Click({Run-Action {AnalyzeNow}})
-$CloseModule.Add_Click({$Log.Document.Blocks.Clear();Write-Log 'EcoClose: lanzador Rust exclusivo, configuracion individual. No es un terminador global.';Snapshot})
-$Settings.Add_Click({$Log.Document.Blocks.Clear();Write-Log 'Modo seguro. Sin servicios residentes ni inicio automatico. No modifica bateria ni seguridad.';Write-Log ('Informes: '+(Join-Path $env:LOCALAPPDATA 'EcoClose\Logs'))})
+$CloseModule.Add_Click({if($script:busy){return};$Log.Document.Blocks.Clear();Write-Log 'EcoClose: lanzador Rust exclusivo, configuracion individual. No es un terminador global.';Snapshot})
+$Settings.Add_Click({if($script:busy){return};$Log.Document.Blocks.Clear();Write-Log 'Modo seguro. Sin servicios residentes ni inicio automatico. No modifica bateria ni seguridad.';Write-Log ('Informes: '+(Join-Path $env:LOCALAPPDATA 'EcoClose\Logs'))})
 $TaskManager.Add_Click({Start-Process "$env:windir\System32\taskmgr.exe"})
 $Exit.Add_Click({if(!$script:busy){$w.Close()}})
 $w.Add_Closing({param($sender,$e) if($script:busy){$e.Cancel=$true}})
