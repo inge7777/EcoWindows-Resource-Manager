@@ -116,18 +116,20 @@ function Inventory{
 }
 # Brief rendered sweep before each synchronous operation, no repeating timer.
 $script:busy=$false
+$script:pendingAction=$null
+$script:sweepTimer=New-Object Windows.Threading.DispatcherTimer
+$script:sweepTimer.Interval=[TimeSpan]::FromMilliseconds(350)
+$script:sweepTimer.Add_Tick({
+    $script:sweepTimer.Stop()
+    try{& $script:pendingAction}catch{Write-Log $_.Exception.Message '#FFB0A5'}
+    finally{$Sweep.IsIndeterminate=$false;$Sweep.Value=0;$script:busy=$false;$script:pendingAction=$null}
+})
 function Run-Action([scriptblock]$action){
     if($script:busy){return}
     $script:busy=$true
+    $script:pendingAction=$action
     $Sweep.IsIndeterminate=$true
-    $timer=New-Object Windows.Threading.DispatcherTimer
-    $timer.Interval=[TimeSpan]::FromMilliseconds(350)
-    $callback={
-        $timer.Stop()
-        try{& $action}catch{Write-Log $_.Exception.Message '#FFB0A5'}
-        finally{$Sweep.IsIndeterminate=$false;$Sweep.Value=0;$script:busy=$false}
-    }.GetNewClosure()
-    $timer.Add_Tick($callback);$timer.Start()
+    $script:sweepTimer.Start()
 }
 $Analyze.Add_Click({Run-Action {AnalyzeNow}})
 $Dashboard.Add_Click({Run-Action {AnalyzeNow}})
