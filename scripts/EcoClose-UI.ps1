@@ -4,7 +4,7 @@ Add-Type -AssemblyName System.Drawing
 $ErrorActionPreference='Stop'
 [Windows.Forms.Application]::EnableVisualStyles()
 $f=New-Object Windows.Forms.Form
-$f.Text='EcoClose | Resource Manager'
+$f.Text='EcoClose 0.2 | Resource Manager'
 $f.Size=New-Object Drawing.Size(850,590)
 $f.MinimumSize=$f.Size
 $f.StartPosition='CenterScreen'
@@ -14,7 +14,7 @@ $f.Font=New-Object Drawing.Font('Segoe UI',10)
 $icon=Join-Path (Split-Path -Parent $PSScriptRoot) 'assets\EcoClose.ico'
 if(Test-Path $icon){$f.Icon=New-Object Drawing.Icon($icon)}
 $title=New-Object Windows.Forms.Label
-$title.Text='ECOCLOSE  |  Control seguro de recursos'
+$title.Text='ECOCLOSE 0.2 | Control seguro de recursos'
 $title.Font=New-Object Drawing.Font('Segoe UI',18,[Drawing.FontStyle]::Bold)
 $title.SetBounds(20,15,790,40)
 $f.Controls.Add($title)
@@ -32,14 +32,29 @@ $log.SetBounds(20,115,790,340)
 $log.Anchor='Top, Bottom, Left, Right'
 $f.Controls.Add($log)
 function Write-Log([string]$s){$log.AppendText($s+[Environment]::NewLine)}
-function Snapshot {
+function Metrics {
     $os=Get-CimInstance Win32_OperatingSystem
-    $summary.Text=('RAM disponible: {0:N2} GiB   |   Procesos: {1}' -f ($os.FreePhysicalMemory/1MB),@(Get-Process).Count)
+    [pscustomobject]@{RAM=$os.FreePhysicalMemory/1MB; Count=@(Get-Process).Count}
+}
+function Snapshot {
+    $m=Metrics
+    $summary.Text=('RAM disponible: {0:N2} GiB   |   Procesos: {1}' -f $m.RAM,$m.Count)
     $all=@(Get-Process)
+    $session=(Get-Process -Id $PID).SessionId
+    $systemNames=@('ApplicationFrameHost','explorer','TextInputHost','StartMenuExperienceHost','ShellExperienceHost','SearchApp','SearchHost','RuntimeBroker','dwm','SystemSettings','Taskmgr','SecurityHealthSystray')
+    $windows=@($all | Where-Object {$_.SessionId -eq $session -and $_.MainWindowHandle -ne 0 -and $_.Id -ne $PID})
     Write-Log ('--- '+(Get-Date -Format 'HH:mm:ss')+' ---')
-    Write-Log 'Ventanas visibles o minimizadas (se conservan):'
-    $all | Where-Object {$_.MainWindowHandle -ne 0 -and $_.Id -ne $PID} | Sort-Object ProcessName | ForEach-Object {Write-Log ("  {0}  PID {1}" -f $_.ProcessName,$_.Id)}
-    Write-Log 'Otros procesos: no se presume que esten abandonados por no tener ventana.'
+    Write-Log 'APLICACIONES CON VENTANA DETECTADA (incluye minimizadas; protegidas)'
+    foreach($g in @($windows | Where-Object {$_.ProcessName -notin $systemNames} | Group-Object ProcessName)){
+        $count=@($all | Where-Object {$_.SessionId -eq $session -and $_.ProcessName -eq $g.Name}).Count
+        Write-Log ("  {0}: {1} procesos del mismo nombre (no todos son necesariamente hijos)" -f $g.Name,$count)
+    }
+    Write-Log ''
+    Write-Log 'COMPONENTES DE WINDOWS CON VENTANA (protegidos)'
+    foreach($p in @($windows | Where-Object {$_.ProcessName -in $systemNames})){Write-Log ("  {0} | PID {1}" -f $p.ProcessName,$p.Id)}
+    Write-Log ''
+    Write-Log 'OTROS PROCESOS: sin clasificar; protegidos por defecto.'
+    Write-Log 'No tener ventana no demuestra que un proceso este abandonado.'
 }
 function Candidates {
     # Strict allowlist: Brave updater crash handlers only, never browser engines.
@@ -74,7 +89,7 @@ Add-Button 'Analizar' 20 {
 }
 Add-Button 'Optimizar seguro' 220 {
     try {
-        $log.Clear(); Snapshot
+        $log.Clear(); $before=Metrics; $closed=0; $failed=0; Snapshot
         $c=@(Candidates)
         if(!$c.Count){Write-Log 'Sin candidatos seguros. No se cerro ningun proceso.'}
         elseif([Windows.Forms.MessageBox]::Show("Cerrar $($c.Count) agentes residuales de Brave? No se cerraran navegadores ni servicios.","EcoClose",'YesNo','Question') -eq 'Yes'){
@@ -89,13 +104,27 @@ Add-Button 'Optimizar seguro' 220 {
                         if([math]::Abs(($proc.StartTime-([datetime]$p.CreationDate).ToLocalTime()).TotalSeconds) -gt 0.01){Write-Log 'OMITIDO: identidad no coincide.';continue}
                     }
                     Stop-Process -InputObject $proc -ErrorAction Stop -Confirm:$false
-                    if($proc.WaitForExit(3000)){Write-Log "CERRADO Y VERIFICADO: $($p.Name) PID $($p.ProcessId)"}else{Write-Log "NO CONFIRMADO: PID $($p.ProcessId)"}
+                    if($proc.WaitForExit(3000)){ $closed++; Write-Log "CERRADO Y VERIFICADO: $($p.Name) PID $($p.ProcessId)"}else{$failed++; Write-Log "NO CONFIRMADO: PID $($p.ProcessId)"}
                     $proc.Dispose()
-                }catch{Write-Log ("NO CERRADO: "+$_.Exception.Message)}
+                }catch{$failed++; Write-Log ("NO CERRADO: "+$_.Exception.Message)}
             }
         }else{Write-Log 'Operacion cancelada.'}
+        $after=Metrics
         Snapshot
-        Write-Log 'Puede volver a analizar, abrir Administrador de tareas o salir.'
+        $remaining=@(Candidates).Count
+        $result=("Cierres confirmados: {0} | Fallos: {1} | Candidatos restantes: {2}" -f $closed,$failed,$remaining)
+        $delta=("RAM antes: {0:N2} GiB | despues: {1:N2} GiB | diferencia: {2:+0.00;-0.00;0.00} GiB" -f $before.RAM,$after.RAM,($after.RAM-$before.RAM))
+        Write-Log $result; Write-Log $delta
+        Write-Log ("Procesos antes: {0} | despues: {1}" -f $before.Count,$after.Count)
+        Write-Log 'Las diferencias incluyen actividad concurrente de Windows.'
+        try {
+            $dir=Join-Path $env:LOCALAPPDATA 'EcoClose\Logs'
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+            $file=Join-Path $dir ("EcoClose_"+(Get-Date -Format 'yyyyMMdd_HHmmss_fff')+".txt")
+            $log.Text | Set-Content -LiteralPath $file -Encoding UTF8
+            Write-Log ("Informe local: "+$file)
+        } catch {Write-Log ("No se pudo guardar informe: "+$_.Exception.Message)}
+        if([Windows.Forms.MessageBox]::Show("$result`n$delta`nDesea realizar otra operacion?","EcoClose - Resultado",'YesNo','Information') -eq 'No'){$f.Close()}
     }catch{Write-Log ("ERROR: "+$_.Exception.Message)}
 }
 Add-Button 'Administrador de tareas' 420 {Start-Process "$env:windir\System32\taskmgr.exe"}
