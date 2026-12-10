@@ -5,7 +5,7 @@ try {
 $xaml=Join-Path $PSScriptRoot 'EcoClose-Suite.xaml'
 $reader=New-Object System.Xml.XmlNodeReader ([xml](Get-Content -LiteralPath $xaml -Raw -Encoding UTF8))
 try {$w=[Windows.Markup.XamlReader]::Load($reader)}finally{$reader.Close()}
-$names='Ram','Total','Delta','Clock','Protected','Closed','Pending','MemoryGauge','Percent','Log','Sweep','BrandImage','BrandFallback','Dashboard','CloseModule','Monitor','Clean','Tools','Settings','Analyze','Optimize','Processes','TaskManager','Exit'
+$names='Ram','Total','Delta','Clock','Protected','Closed','Pending','MemoryGauge','Percent','Log','Sweep','BrandImage','BrandFallback','Dashboard','CloseModule','Monitor','Clean','Tools','Settings','Analyze','Optimize','Processes','TaskManager','Exit','MotionToggle','MinimizeWindow','MaximizeWindow','CloseWindow','WaveMotion'
 foreach($n in $names){Set-Variable -Name $n -Value $w.FindName($n)}
 # Decode PNG directly rather than Icon.ToBitmap, which corrupted the previous logo.
 $root=Split-Path -Parent $PSScriptRoot
@@ -144,6 +144,31 @@ $Settings.Add_Click({if($script:busy){return};$Log.Document.Blocks.Clear();Write
 $TaskManager.Add_Click({Start-Process "$env:windir\System32\taskmgr.exe"})
 $Exit.Add_Click({if(!$script:busy){$w.Close()}})
 $w.Add_Closing({param($sender,$e) if($script:busy){$e.Cancel=$true}})
-$w.Add_ContentRendered({Run-Action {AnalyzeNow}})
+# EcoDesign Motion: compositor animation only while the window is active.
+$script:motionEnabled=[Windows.SystemParameters]::ClientAreaAnimation
+function Update-Motion {
+    $running=$script:motionEnabled -and $w.IsActive -and $w.WindowState -ne 'Minimized'
+    $WaveMotion.BeginAnimation([Windows.Media.TranslateTransform]::XProperty,$null)
+    $WaveMotion.X=-1
+    if($running){
+        $anim=New-Object Windows.Media.Animation.DoubleAnimation
+        $anim.From=-1; $anim.To=1
+        $anim.Duration=[Windows.Duration]::new([TimeSpan]::FromSeconds(5))
+        $anim.RepeatBehavior=[Windows.Media.Animation.RepeatBehavior]::Forever
+        $anim.AutoReverse=$true
+        [Windows.Media.Animation.Timeline]::SetDesiredFrameRate($anim,24)
+        $WaveMotion.BeginAnimation([Windows.Media.TranslateTransform]::XProperty,$anim)
+    }
+    $MotionToggle.Content=if($script:motionEnabled){'Movimiento: SI'}else{'Movimiento: NO'}
+}
+$MotionToggle.Add_Click({$script:motionEnabled=-not $script:motionEnabled;Update-Motion})
+$MinimizeWindow.Add_Click({[Windows.SystemCommands]::MinimizeWindow($w)})
+$MaximizeWindow.Add_Click({if($w.WindowState -eq 'Maximized'){[Windows.SystemCommands]::RestoreWindow($w)}else{[Windows.SystemCommands]::MaximizeWindow($w)}})
+$CloseWindow.Add_Click({if(!$script:busy){$w.Close()}})
+$w.Add_Activated({Update-Motion})
+$w.Add_Deactivated({Update-Motion})
+$w.Add_StateChanged({Update-Motion})
+$w.Add_Closed({$WaveMotion.BeginAnimation([Windows.Media.TranslateTransform]::XProperty,$null);$script:sweepTimer.Stop()})
+$w.Add_ContentRendered({Update-Motion;Run-Action {AnalyzeNow}})
 [void]$w.ShowDialog()
 }catch{[void][Windows.MessageBox]::Show($_.Exception.Message,'EcoClose - Error');exit 1}
