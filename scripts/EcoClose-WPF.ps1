@@ -1,0 +1,146 @@
+# WPF dashboard. All operations on demand, no resident monitor.
+Add-Type -AssemblyName PresentationFramework,PresentationCore,WindowsBase
+$ErrorActionPreference='Stop'
+try {
+$xaml=Join-Path $PSScriptRoot 'EcoClose-Suite.xaml'
+$reader=New-Object System.Xml.XmlNodeReader ([xml](Get-Content -LiteralPath $xaml -Raw -Encoding UTF8))
+try {$w=[Windows.Markup.XamlReader]::Load($reader)}finally{$reader.Close()}
+$names='Ram','Total','Delta','Clock','Protected','Closed','Pending','MemoryGauge','Percent','Log','Sweep','BrandImage','BrandFallback','Dashboard','CloseModule','Monitor','Clean','Tools','Settings','Analyze','Optimize','Processes','TaskManager','Exit'
+foreach($n in $names){Set-Variable -Name $n -Value $w.FindName($n)}
+# Decode PNG directly rather than Icon.ToBitmap, which corrupted the previous logo.
+$root=Split-Path -Parent $PSScriptRoot
+foreach($path in @((Join-Path $root 'assets\EcoClose.png'),(Join-Path $PSScriptRoot 'EcoClose.png'),(Join-Path $root 'assets\EcoClose.ico'),(Join-Path $PSScriptRoot 'EcoClose.ico'))){
+    if(Test-Path -LiteralPath $path){
+        try{
+            $b=New-Object Windows.Media.Imaging.BitmapImage
+            $b.BeginInit();$b.CacheOption='OnLoad';$b.UriSource=[uri]$path;$b.EndInit();$b.Freeze()
+            $BrandImage.Source=$b;$BrandFallback.Visibility='Collapsed';$w.Icon=$b;break
+        }catch{}
+    }
+}
+$w.MaxWidth=[Windows.SystemParameters]::WorkArea.Width
+$w.MaxHeight=[Windows.SystemParameters]::WorkArea.Height
+$w.Width=[math]::Min($w.Width,$w.MaxWidth)
+$w.Height=[math]::Min($w.Height,$w.MaxHeight)
+function Write-Log([string]$message,[string]$color='#E5F3FF'){
+    $p=New-Object Windows.Documents.Paragraph
+    $p.Margin=New-Object Windows.Thickness(0,2,0,2)
+    $run=New-Object Windows.Documents.Run($message)
+    $run.Foreground=[Windows.Media.BrushConverter]::new().ConvertFromString($color)
+    $p.Inlines.Add($run);$Log.Document.Blocks.Add($p);$Log.ScrollToEnd()
+}
+function Metrics{
+    $os=Get-CimInstance Win32_OperatingSystem
+    [pscustomobject]@{RAM=$os.FreePhysicalMemory/1MB;Count=@(Get-Process).Count;Percent=100*$os.FreePhysicalMemory/$os.TotalVisibleMemorySize}
+}
+function Candidates {
+    # Strict allowlist: Brave updater crash handlers only, never browser engines.
+    # No arbitrary names, no services, no system or security processes.
+    $all=@(Get-CimInstance Win32_Process)
+    if($all | Where-Object {$_.Name -match '^(brave|braveupdate|bravesoftwareupdate|updater|setup)\.exe$'}){return}
+    foreach($p in $all){
+        if($p.Name -notmatch '^BraveCrashHandler(64)?\.exe$'){continue}
+        if($p.ExecutablePath -notmatch '^[A-Za-z]:\\Program Files \(x86\)\\BraveSoftware\\Update\\[^\\]+\\BraveCrashHandler(64)?\.exe$'){continue}
+        if($all | Where-Object {$_.ProcessId -eq $p.ParentProcessId}){continue}
+        if($p.SessionId -ne (Get-Process -Id $PID).SessionId){continue}
+        $p
+    }
+}
+
+function Snapshot{
+    $m=Metrics
+    $Ram.Text=('{0:N2} GiB' -f $m.RAM);$Total.Text=[string]$m.Count
+    $Clock.Text=Get-Date -Format HH:mm:ss
+    $MemoryGauge.Value=[math]::Max(0,[math]::Min(100,$m.Percent))
+    $Percent.Text=('{0:N1}% disponible' -f $m.Percent)
+    $all=@(Get-Process)
+    $session=(Get-Process -Id $PID).SessionId
+    $sys=@('ApplicationFrameHost','explorer','TextInputHost','StartMenuExperienceHost','ShellExperienceHost','SearchApp','SearchHost','RuntimeBroker','dwm','SystemSettings','Taskmgr','SecurityHealthSystray')
+    $windows=@($all|Where-Object {$_.SessionId -eq $session -and $_.MainWindowHandle -ne 0 -and $_.Id -ne $PID})
+    $Protected.Text=[string]$windows.Count
+    $c=@(Candidates);$Pending.Text=[string]$c.Count
+    Write-Log 'APLICACIONES ABIERTAS PROTEGIDAS' '#29F0F4'
+    foreach($g in @($windows|Where-Object {$_.ProcessName -notin $sys}|Group-Object ProcessName)){
+        $count=@($all|Where-Object {$_.SessionId -eq $session -and $_.ProcessName -eq $g.Name}).Count
+        Write-Log ("  {0}: {1} procesos del mismo nombre" -f $g.Name,$count)
+    }
+    Write-Log 'COMPONENTES DE WINDOWS PROTEGIDOS' '#29F0F4'
+    foreach($p in @($windows|Where-Object {$_.ProcessName -in $sys})){Write-Log ("  {0} | PID {1}" -f $p.ProcessName,$p.Id)}
+    Write-Log 'CANDIDATOS A LIMPIEZA' '#29F0F4'
+    foreach($p in $c){Write-Log ("  {0} | PID {1}" -f $p.Name,$p.ProcessId)}
+    if(!$c.Count){Write-Log '  Ningun candidato compatible.'}
+    Write-Log 'Los procesos sin clasificar se conservan; no tener ventana no implica estar abandonado.' '#9BB9CD'
+}
+function AnalyzeNow{
+    $Log.Document.Blocks.Clear();Snapshot
+}
+function OptimizeNow{
+    $Log.Document.Blocks.Clear();$before=Metrics;$count=0;$failed=0
+    $c=@(Candidates)
+    if($c.Count -and [Windows.MessageBox]::Show($w,"Cerrar $($c.Count) agentes residuales identificados de Brave?","EcoClose",'YesNo','Question') -eq 'Yes'){
+        foreach($p in $c){
+            $proc=$null
+            try{
+                $again=@(Candidates|Where-Object {$_.ProcessId -eq $p.ProcessId -and $_.CreationDate -eq $p.CreationDate -and $_.ExecutablePath -eq $p.ExecutablePath})
+                if($again.Count -ne 1){Write-Log "OMITIDO: PID $($p.ProcessId) cambio.";continue}
+                $proc=Get-Process -Id $p.ProcessId -ErrorAction Stop
+                $null=$proc.Handle
+                if([math]::Abs(($proc.StartTime-([datetime]$p.CreationDate).ToLocalTime()).TotalSeconds) -gt .01){Write-Log 'OMITIDO: identidad no coincide.';continue}
+                $proc.Kill()
+                if($proc.WaitForExit(3000)){$count++;Write-Log "CERRADO Y VERIFICADO: $($p.Name) PID $($p.ProcessId)" '#62F293'}else{$failed++;Write-Log 'Cierre no confirmado.'}
+            }catch{$failed++;Write-Log $_.Exception.Message '#FFB0A5'}finally{if($proc){$proc.Dispose()}}
+        }
+    }elseif($c.Count){Write-Log 'Operacion cancelada.'}else{Write-Log 'Sin candidatos compatibles. No se cerro ningun proceso.'}
+    $after=Metrics
+    $Closed.Text=[string]$count
+    $Delta.Text=('{0:+0.00;-0.00;0.00} GiB' -f ($after.RAM-$before.RAM))
+    Snapshot
+    $result="Cierres confirmados: $count | Fallos: $failed | Candidatos restantes: $($Pending.Text)"
+    Write-Log 'RESULTADOS DE OPTIMIZACION' '#29F0F4'
+    Write-Log $result
+    Write-Log ("RAM antes: {0:N2} | despues: {1:N2} GiB. Diferencia global, no ahorro atribuido." -f $before.RAM,$after.RAM)
+    Write-Log ("Procesos antes: {0} | despues: {1}" -f $before.Count,$after.Count)
+    try{
+        $dir=Join-Path $env:LOCALAPPDATA 'EcoClose\Logs'
+        New-Item -ItemType Directory $dir -Force|Out-Null
+        $file=Join-Path $dir ("EcoClose_"+(Get-Date -Format yyyyMMdd_HHmmss_fff)+".txt")
+        $range=New-Object Windows.Documents.TextRange($Log.Document.ContentStart,$Log.Document.ContentEnd)
+        $range.Text|Set-Content -LiteralPath $file -Encoding UTF8
+        Write-Log "Informe: $file"
+    }catch{Write-Log $_.Exception.Message}
+    if([Windows.MessageBox]::Show($w,"$result`nDesea realizar otra operacion?","EcoClose - Resultado",'YesNo','Information') -eq 'No'){$script:busy=$false;$w.Close()}
+}
+function Inventory{
+    $Log.Document.Blocks.Clear();Write-Log 'INVENTARIO DE PROCESOS | SOLO LECTURA' '#29F0F4'
+    foreach($p in @(Get-Process|Sort-Object ProcessName)){Write-Log ('{0} | PID {1} | Privada comprometida {2:N1} MiB' -f $p.ProcessName,$p.Id,($p.PrivateMemorySize64/1MB))}
+}
+# Brief rendered sweep before each synchronous operation, no repeating timer.
+$script:busy=$false
+function Run-Action([scriptblock]$action){
+    if($script:busy){return}
+    $script:busy=$true
+    $Sweep.IsIndeterminate=$true
+    $timer=New-Object Windows.Threading.DispatcherTimer
+    $timer.Interval=[TimeSpan]::FromMilliseconds(350)
+    $callback={
+        $timer.Stop()
+        try{& $action}catch{Write-Log $_.Exception.Message '#FFB0A5'}
+        finally{$Sweep.IsIndeterminate=$false;$Sweep.Value=0;$script:busy=$false}
+    }.GetNewClosure()
+    $timer.Add_Tick($callback);$timer.Start()
+}
+$Analyze.Add_Click({Run-Action {AnalyzeNow}})
+$Dashboard.Add_Click({Run-Action {AnalyzeNow}})
+$Optimize.Add_Click({Run-Action {OptimizeNow}})
+$Clean.Add_Click({Run-Action {OptimizeNow}})
+$Processes.Add_Click({Run-Action {Inventory}})
+$Tools.Add_Click({Run-Action {Inventory}})
+$Monitor.Add_Click({Run-Action {AnalyzeNow}})
+$CloseModule.Add_Click({$Log.Document.Blocks.Clear();Write-Log 'EcoClose: lanzador Rust exclusivo, configuracion individual. No es un terminador global.';Snapshot})
+$Settings.Add_Click({$Log.Document.Blocks.Clear();Write-Log 'Modo seguro. Sin servicios residentes ni inicio automatico. No modifica bateria ni seguridad.';Write-Log ('Informes: '+(Join-Path $env:LOCALAPPDATA 'EcoClose\Logs'))})
+$TaskManager.Add_Click({Start-Process "$env:windir\System32\taskmgr.exe"})
+$Exit.Add_Click({if(!$script:busy){$w.Close()}})
+$w.Add_Closing({param($sender,$e) if($script:busy){$e.Cancel=$true}})
+$w.Add_ContentRendered({Run-Action {AnalyzeNow}})
+[void]$w.ShowDialog()
+}catch{[void][Windows.MessageBox]::Show($_.Exception.Message,'EcoClose - Error');exit 1}
