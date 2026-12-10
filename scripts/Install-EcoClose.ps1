@@ -1,13 +1,14 @@
 $ErrorActionPreference='Stop'
 try {
     $root=Split-Path -Parent $PSScriptRoot
-    $source=Join-Path $PSScriptRoot 'EcoClose-UI.ps1'
+    $source=Join-Path $PSScriptRoot 'EcoClose-WPF.ps1'
     if (!(Test-Path -LiteralPath $source -PathType Leaf)) {throw 'Extract the complete ZIP first.'}
     $dest=Join-Path $env:LOCALAPPDATA 'EcoClose'
     New-Item -ItemType Directory -Path $dest -Force | Out-Null
-    $ui=Join-Path $dest 'EcoClose-UI.ps1'
+    $ui=Join-Path $dest 'EcoClose-WPF.ps1'
     if(Test-Path $ui){Copy-Item $ui ($ui+'.'+(Get-Date -Format yyyyMMdd_HHmmssfff)+'.bak')}
     Copy-Item -LiteralPath $source -Destination $ui -Force
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'EcoClose-Suite.xaml') -Destination $dest -Force
     $ico=Join-Path $root 'assets\EcoClose.ico'
     $installedIcon=Join-Path $dest 'EcoClose.ico'
     if(Test-Path $ico){Copy-Item $ico $installedIcon -Force}
