@@ -1,0 +1,32 @@
+name: ECOWindows performance checks
+on:
+  push:
+    paths: ['performance/**', '.github/workflows/ecowindows-performance.yml']
+  pull_request:
+    paths: ['performance/**', '.github/workflows/ecowindows-performance.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Parse PowerShell
+        shell: powershell
+        run: |
+          $tokens = $null; $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile("$PWD/performance/EcoWindows.ps1", [ref]$tokens, [ref]$errors) | Out-Null
+          if ($errors.Count) { $errors | Format-List; exit 1 }
+      - name: Test native diagnostic and scoped search
+        shell: powershell
+        run: |
+          cargo test --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --manifest-path performance/Cargo.toml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --locked --release --manifest-path performance/Cargo.toml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Read-only plan
+        shell: powershell
+        run: ./performance/EcoWindows.ps1 -Action Plan
