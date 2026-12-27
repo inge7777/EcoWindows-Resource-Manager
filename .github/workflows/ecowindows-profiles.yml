@@ -1,0 +1,37 @@
+name: ECOWindows visual profiles
+on:
+  push:
+    branches: [feature/ecowindows-performance]
+    paths:
+      - 'performance/profiles/**'
+      - '.github/workflows/ecowindows-profiles.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Parse and test on temporary configuration
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($file in @('EcoProfile.ps1','Test-EcoProfile.ps1')) {
+            $tokens = $null
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD "performance/profiles/$file"),[ref]$tokens,[ref]$errors) | Out-Null
+            if ($errors.Count) { throw ($errors | Out-String) }
+          }
+          & .\performance\profiles\Test-EcoProfile.ps1
+      - name: Stage profile module
+        shell: powershell
+        run: |
+          New-Item -ItemType Directory -Path dist | Out-Null
+          Copy-Item performance/profiles/EcoProfile.ps1,performance/profiles/README.md dist
+          $hash = (Get-FileHash dist/EcoProfile.ps1 -Algorithm SHA256).Hash
+          "$hash  EcoProfile.ps1" | Set-Content dist/SHA256SUMS.txt -Encoding ASCII
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ECOWindows-VisualProfiles-v0.1
+          path: dist/
