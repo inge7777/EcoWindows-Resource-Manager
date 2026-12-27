@@ -163,23 +163,33 @@ mod win {
         let key = file_key(path)?;
         let basename = path.file_name().ok_or_else(||error("Missing executable name"))?.to_string_lossy().to_lowercase();
         let mut out = Vec::new();
+        let mut cache = BTreeMap::<PathBuf,String>::new();
         for p in processes()? {
             if p.name == basename {
                 let k = image(p.pid).ok_or_else(||error("Cannot verify an existing same-name process; no action"))?;
-                if file_key(&k)? == key { out.push(p.pid); }
+                let found = if let Some(v)=cache.get(&k) {v.clone()} else {let v=file_key(&k)?;cache.insert(k,v.clone());v};
+                if found == key { out.push(p.pid); }
             }
         }
         Ok(out)
     }
     fn watch(path: &Path) -> io::Result<()> {
         let mut last = None;
+        let mut unavailable = false;
         let start=Instant::now();
         while start.elapsed() < Duration::from_secs(600) {
-            let ids=exact_pids(path)?;
-            let w=window_pids()?;
-            let visible=ids.iter().filter(|p|w.contains(p)).count();
-            let now=(ids.len(),visible);
-            if Some(now)!=last { println!("observed={} visible_window_processes={} (read-only)",now.0,now.1); last=Some(now); }
+            // Short-lived browser children can vanish between snapshot and path query.
+            // A failed sample is unknown, never zero and never a reason to terminate.
+            match exact_pids(path).and_then(|ids| window_pids().map(|w| (ids.len(), ids.iter().filter(|p|w.contains(p)).count()))) {
+                Ok(now) => {
+                    if Some(now)!=last { println!("observed={} visible_window_processes={} (read-only)",now.0,now.1); last=Some(now); }
+                    unavailable=false;
+                }
+                Err(e) => {
+                    if !unavailable { eprintln!("Observation unavailable: {e}; retrying"); }
+                    unavailable=true; last=None;
+                }
+            }
             thread::sleep(INTERVAL);
         }
         Ok(())
