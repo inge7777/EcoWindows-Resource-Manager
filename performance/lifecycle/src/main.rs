@@ -1,5 +1,52 @@
 use std::time::Duration;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Identity { pid: u32, birth: u64 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Activity { cpu: u64, read: u64, write: u64, other: u64, ops: u64 }
+fn quiet(old: Activity, new: Activity) -> bool {
+    new.cpu.checked_sub(old.cpu).is_some_and(|d|d<=100_000)
+        && old.read==new.read && old.write==new.write && old.other==new.other && old.ops==new.ops
+}
+#[derive(Clone, Debug)]
+struct ExternalMember { id: Identity, parent: u32, activity: Activity }
+#[derive(Default)]
+struct ExternalGate {
+    seen: bool,
+    cohort: std::collections::BTreeSet<Identity>,
+    previous: std::collections::BTreeMap<Identity,Activity>,
+    quiet_since: Option<Duration>,
+}
+impl ExternalGate {
+    fn unavailable(&mut self) { self.quiet_since=None; self.previous.clear(); }
+    fn sample(&mut self, now:Duration, members:&[ExternalMember], visible:&std::collections::HashSet<u32>, hold:Duration)->bool {
+        let current:std::collections::BTreeMap<_,_>=members.iter().map(|m|(m.id,m.activity)).collect();
+        self.cohort.retain(|id|current.contains_key(id));
+        if members.is_empty() { *self=Self::default(); return false; }
+        if members.iter().any(|m|visible.contains(&m.id.pid)) {
+            self.seen=true;
+            for m in members { if visible.contains(&m.id.pid) { self.cohort.insert(m.id); } }
+            // Enrol descendants only while a visible window belongs to this exact executable.
+            loop {
+                let before=self.cohort.len();
+                for m in members {
+                    if self.cohort.iter().any(|p|p.pid==m.parent && p.birth<=m.id.birth) { self.cohort.insert(m.id); }
+                }
+                if before==self.cohort.len(){break;}
+            }
+            self.quiet_since=None; self.previous=current; return false;
+        }
+        if !self.seen || self.cohort.is_empty() || members.iter().any(|m|!self.cohort.contains(&m.id)) {
+            self.unavailable(); return false;
+        }
+        let stable=current.len()==self.previous.len() && current.iter().all(|(id,a)|self.previous.get(id).is_some_and(|b|quiet(*b,*a)));
+        self.previous=current;
+        if !stable {self.quiet_since=None;return false;}
+        let since=*self.quiet_since.get_or_insert(now);
+        now.saturating_sub(since)>=hold
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Decision { Continue, Empty, StartupUnobserved, ReportResidual, CleanupOwned }
 
@@ -44,6 +91,13 @@ mod win {
     #[repr(C)]
     struct ProcessInfo { process: Handle, thread: Handle, pid: u32, tid: u32 }
     #[repr(C)]
+    #[derive(Clone,Copy,Default)]
+    struct FileTime { low:u32, high:u32 }
+    impl FileTime { fn value(self)->u64 {(u64::from(self.high)<<32)|u64::from(self.low)} }
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters { read_ops:u64, write_ops:u64, other_ops:u64, read_bytes:u64, write_bytes:u64, other_bytes:u64 }
+    #[repr(C)]
     struct ProcessEntry {
         size: u32, usage: u32, pid: u32, heap: usize, module: u32, threads: u32,
         parent: u32, priority: i32, flags: u32, name: [u16; 260],
@@ -59,6 +113,10 @@ mod win {
         fn ResumeThread(thread: Handle) -> u32;
         fn TerminateProcess(process: Handle, code: u32) -> i32;
         fn GetCurrentProcessId() -> u32;
+        fn GetCurrentProcess() -> Handle;
+        fn GetProcessTimes(process:Handle, creation:*mut FileTime, exit:*mut FileTime, kernel:*mut FileTime, user:*mut FileTime)->i32;
+        fn GetProcessIoCounters(process:Handle, counters:*mut IoCounters)->i32;
+        fn WaitForSingleObject(handle:Handle, ms:u32)->u32;
         fn GetLastError() -> u32;
         fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> i32;
         fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> Handle;
@@ -66,6 +124,12 @@ mod win {
         fn Process32NextW(snapshot: Handle, entry: *mut ProcessEntry) -> i32;
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
         fn QueryFullProcessImageNameW(process: Handle, flags: u32, path: *mut u16, len: *mut u32) -> i32;
+    }
+    #[link(name="advapi32")]
+    extern "system" {
+        fn OpenProcessToken(process:Handle,desired:u32,token:*mut Handle)->i32;
+        fn GetTokenInformation(token:Handle,class:i32,info:*mut c_void,len:u32,returned:*mut u32)->i32;
+        fn EqualSid(a:*const c_void,b:*const c_void)->i32;
     }
     #[link(name="user32")]
     extern "system" {
@@ -106,11 +170,14 @@ mod win {
     }
     fn image(pid: u32) -> Option<PathBuf> {
         let h = Owned::new(unsafe { OpenProcess(QUERY_LIMITED,0,pid) }).ok()?;
+        image_handle(&h)
+    }
+    fn image_handle(h:&Owned)->Option<PathBuf> {
         let mut name = vec![0u16; 32768]; let mut len = name.len() as u32;
         if unsafe { QueryFullProcessImageNameW(h.0,0,name.as_mut_ptr(),&mut len) } == 0 { return None; }
         Some(PathBuf::from(OsString::from_wide(&name[..len as usize])))
     }
-    struct Proc { pid: u32, name: String }
+    struct Proc { pid: u32, parent:u32, name: String }
     fn processes() -> io::Result<Vec<Proc>> {
         let own = session(unsafe { GetCurrentProcessId() }).ok_or_else(|| error("Cannot identify current session"))?;
         let snapshot = Owned::new(unsafe { CreateToolhelp32Snapshot(2,0) })?;
@@ -120,7 +187,7 @@ mod win {
         loop {
             if session(e.pid) == Some(own) {
                 let end = e.name.iter().position(|c| *c == 0).unwrap_or(e.name.len());
-                out.push(Proc { pid:e.pid, name:String::from_utf16_lossy(&e.name[..end]).to_lowercase() });
+                out.push(Proc { pid:e.pid, parent:e.parent, name:String::from_utf16_lossy(&e.name[..end]).to_lowercase() });
             }
             if unsafe { Process32NextW(snapshot.0,&mut e) } == 0 {
                 if unsafe { GetLastError() } != 18 { return Err(io::Error::last_os_error()); }
@@ -192,6 +259,124 @@ mod win {
             }
             thread::sleep(INTERVAL);
         }
+        Ok(())
+    }
+    fn user_sid(process:Handle)->io::Result<Vec<usize>> {
+        let mut raw=null_mut();
+        if unsafe{OpenProcessToken(process,8,&mut raw)}==0{return Err(io::Error::last_os_error());}
+        let token=Owned::new(raw)?;
+        let mut needed=0;
+        unsafe{GetTokenInformation(token.0,1,null_mut(),0,&mut needed);}
+        if needed< size_of::<usize>() as u32 || needed>8192 {return Err(error("Invalid token user size"));}
+        let mut data=vec![0usize;(needed as usize).div_ceil(size_of::<usize>())];
+        if unsafe{GetTokenInformation(token.0,1,data.as_mut_ptr().cast(),needed,&mut needed)}==0{return Err(io::Error::last_os_error());}
+        Ok(data)
+    }
+    fn same_user(h:&Owned,own:&[usize])->io::Result<bool> {
+        let other=user_sid(h.0)?;
+        if other[0]==0 || own[0]==0 {return Err(error("Missing SID"));}
+        Ok(unsafe{EqualSid(other[0] as *const c_void,own[0] as *const c_void)}!=0)
+    }
+    fn identity_activity(h:&Owned,pid:u32)->io::Result<(Identity,Activity)> {
+        let(mut c,mut e,mut k,mut u)=(FileTime::default(),FileTime::default(),FileTime::default(),FileTime::default());
+        if unsafe{GetProcessTimes(h.0,&mut c,&mut e,&mut k,&mut u)}==0{return Err(io::Error::last_os_error());}
+        let mut io=IoCounters::default();
+        if unsafe{GetProcessIoCounters(h.0,&mut io)}==0{return Err(io::Error::last_os_error());}
+        if e.value()!=0 {return Err(error("Process exited during observation"));}
+        Ok((Identity{pid,birth:c.value()},Activity{cpu:k.value().saturating_add(u.value()),read:io.read_bytes,write:io.write_bytes,other:io.other_bytes,ops:io.read_ops.saturating_add(io.write_ops).saturating_add(io.other_ops)}))
+    }
+    fn external_snapshot(path:&Path,own:&[usize])->io::Result<Vec<ExternalMember>> {
+        let key=file_key(path)?;
+        let base=path.file_name().ok_or_else(||error("Missing name"))?.to_string_lossy().to_lowercase();
+        let mut cache=BTreeMap::<PathBuf,String>::new();
+        let mut out=Vec::new();
+        for p in processes()?.into_iter().filter(|p|p.name==base) {
+            let h=Owned::new(unsafe{OpenProcess(QUERY_LIMITED,0,p.pid)})?;
+            let image=image_handle(&h).ok_or_else(||error("Image unavailable"))?;
+            let found=if let Some(v)=cache.get(&image){v.clone()}else{let v=file_key(&image)?;cache.insert(image,v.clone());v};
+            if found!=key {continue;}
+            if !same_user(&h,own)? {return Err(error("A same-path process belongs to another user; no cleanup"));}
+            let(id,activity)=identity_activity(&h,p.pid)?;
+            out.push(ExternalMember{id,parent:p.parent,activity});
+        }
+        Ok(out)
+    }
+    fn verified_handle(path:&Path,own:&[usize],id:Identity)->io::Result<Owned> {
+        let h=Owned::new(unsafe{OpenProcess(QUERY_LIMITED|1|0x100000,0,id.pid)})?;
+        let own_session=session(unsafe{GetCurrentProcessId()}).ok_or_else(||error("Current session unavailable"))?;
+        if session(id.pid)!=Some(own_session) || !same_user(&h,own)? ||
+            file_key(&image_handle(&h).ok_or_else(||error("Image unavailable"))?)?!=file_key(path)? ||
+            identity_activity(&h,id.pid)?.0!=id {return Err(error("Process identity changed; refused"));}
+        Ok(h)
+    }
+    fn external_cleanup(path:&Path,own:&[usize],expected:&[ExternalMember])->io::Result<usize> {
+        // Acquire stable process handles before any action. Never terminate by PID alone.
+        let mut handles=Vec::new();
+        for m in expected {handles.push((m.id,verified_handle(path,own,m.id)?));}
+        let next=external_snapshot(path,own)?;
+        let visible=window_pids()?;
+        if next.len()!=expected.len() || next.iter().any(|m| visible.contains(&m.id.pid) || !expected.iter().any(|e|e.id==m.id && quiet(e.activity,m.activity))) {
+            return Err(error("Window, membership or activity changed; cleanup postponed"));
+        }
+        handles.sort_by_key(|(id,_)|std::cmp::Reverse(id.birth));
+        let mut done=0;
+        for (id,h) in handles {
+            // Recheck new same-image processes and visible windows before each termination.
+            let current_members=match external_snapshot(path,own){Ok(m)=>m,Err(_)=>break};
+            let visible=window_pids()?;
+            if current_members.iter().any(|m|visible.contains(&m.id.pid) || !next.iter().any(|n|n.id==m.id && quiet(n.activity,m.activity))){break;}
+            let Ok((current,activity))=identity_activity(&h,id.pid) else {continue;};
+            if current!=id || !next.iter().any(|m|m.id==id && quiet(m.activity,activity)){break;}
+            if unsafe{TerminateProcess(h.0,0xEC02)}==0 {return Err(io::Error::last_os_error());}
+            if unsafe{WaitForSingleObject(h.0,2000)}!=0 {eprintln!("Termination requested but not confirmed; stopping this pass."); break;}
+            done+=1;
+        }
+        Ok(done)
+    }
+    fn watch_external(path:&Path)->io::Result<()> {
+        if protected(path){return Err(error("External cleanup refused for protected application"));}
+        let own=user_sid(unsafe{GetCurrentProcess()})?;
+        let mut gate=ExternalGate::default();
+        let start=Instant::now();
+        let mut last=None;
+        let mut unavailable=false;
+        println!("EXTERNAL CLEANUP OPT-IN: selected executable only. Close all its windows, stop transfers and automation, save work first. No guarantee of data safety. Ctrl+C stops.");
+        println!("Requires a visible window observed first, verified same-user descendants, and at least 60 seconds of quiet without any visible window.");
+        loop {
+            let sample=external_snapshot(path,&own).and_then(|m|window_pids().map(|w|(m,w)));
+            match sample {
+                Ok((members,visible))=>{
+                    unavailable=false;
+                    let state=(members.len(),members.iter().filter(|m|visible.contains(&m.id.pid)).count());
+                    if Some(state)!=last{println!("observed={} visible_window_processes={}",state.0,state.1);last=Some(state);}
+                    if gate.sample(start.elapsed(),&members,&visible,Duration::from_secs(60)){
+                        match external_cleanup(path,&own,&members){
+                            Ok(n)=>println!("Explicit external cleanup: {} verified process(es) terminated.",n),
+                            Err(e)=>eprintln!("Cleanup refused or interrupted: {e}"),
+                        }
+                        gate.unavailable();
+                    }
+                    thread::sleep(if members.is_empty(){Duration::from_secs(5)}else{INTERVAL});
+                }
+                Err(e)=>{
+                    if !unavailable{eprintln!("Observation unavailable: {e}; no cleanup.");}
+                    unavailable=true;last=None;gate.unavailable();thread::sleep(INTERVAL);
+                }
+            }
+        }
+    }
+    fn external_self_test()->io::Result<()>{
+        let exe=env::current_exe()?;
+        let mut child=std::process::Command::new(&exe).arg("fixture-child").spawn()?;
+        let own=user_sid(unsafe{GetCurrentProcess()})?;
+        let h=Owned::new(unsafe{OpenProcess(QUERY_LIMITED,0,child.id())})?;
+        let(id,_)=identity_activity(&h,child.id())?;
+        if verified_handle(&exe,&own,Identity{pid:id.pid,birth:id.birth.wrapping_add(1)}).is_ok(){return Err(error("Wrong identity accepted"));}
+        let verified=verified_handle(&exe,&own,id)?;
+        if unsafe{TerminateProcess(verified.0,0xEC02)}==0{return Err(io::Error::last_os_error());}
+        if unsafe{WaitForSingleObject(verified.0,5000)}!=0{return Err(error("Fixture did not exit"));}
+        child.wait()?;
+        println!("External identity test passed: wrong birth refused; only synthetic child terminated.");
         Ok(())
     }
     fn members(job: &Owned) -> io::Result<Vec<u32>> {
@@ -288,6 +473,8 @@ mod win {
         match a.first().and_then(|s|s.to_str()) {
             Some("audit") if a.len()==1=>audit(),
             Some("watch") if a.len()==2=>watch(&target(&a[1])?),
+            Some("watch-cleanup") if a.len()==3 && a[1]=="--confirm-external-cleanup"=>watch_external(&target(&a[2])?),
+            Some("external-self-test") if a.len()==1=>external_self_test(),
             Some("run") if a.len()>=2=>{
                 let mut i=1;
                 let cleanup=a.get(i).is_some_and(|s|s=="--cleanup-owned");
@@ -301,7 +488,7 @@ mod win {
                 thread::sleep(Duration::from_secs(20)); Ok(())
             },
             Some("fixture-child") if a.len()==1=>{thread::sleep(Duration::from_secs(20)); Ok(())},
-            _=>Err(error("Usage: eco-lifecycle audit | watch <exe> | run [--cleanup-owned] <exe> [arguments]"))
+            _=>Err(error("Usage: eco-lifecycle audit | watch <exe> | watch-cleanup --confirm-external-cleanup <exe> | run [--cleanup-owned] <exe> [arguments]"))
         }
     }
 }
@@ -313,6 +500,25 @@ fn main() { eprintln!("EcoLifecycle is Windows only."); }
 mod tests {
     use super::*;
     fn d(n:u64)->Duration{Duration::from_secs(n)}
+    fn member(pid:u32,birth:u64,parent:u32,io:u64)->ExternalMember{ExternalMember{id:Identity{pid,birth},parent,activity:Activity{cpu:0,read:0,write:io,other:0,ops:0}}}
+    #[test] fn external_requires_visible_cohort_and_quiet(){
+        use std::collections::HashSet;
+        let mut g=ExternalGate::default();let none=HashSet::new();let mut visible=HashSet::new();visible.insert(10);
+        let root=member(10,100,0,0);let child=member(11,101,10,0);
+        assert!(!g.sample(d(999),&[child.clone()],&none,d(60)));
+        assert!(!g.sample(d(1000),&[root.clone(),child.clone()],&visible,d(60)));
+        assert!(!g.sample(d(1001),&[child.clone()],&none,d(60)));
+        assert!(!g.sample(d(1003),&[child.clone()],&none,d(60)));
+        assert!(!g.sample(d(1062),&[child.clone()],&none,d(60)));
+        assert!(g.sample(d(1063),&[child.clone()],&none,d(60)));
+        let active=member(11,101,10,1);
+        assert!(!g.sample(d(1064),&[active.clone()],&none,d(60)));
+        assert!(!g.sample(d(1124),&[active.clone()],&none,d(60)));
+        let foreign=member(12,102,0,0);
+        assert!(!g.sample(d(1200),&[active.clone(),foreign],&none,d(60)));
+        let reused=member(11,900,10,0);
+        assert!(!g.sample(d(1300),&[reused],&none,d(60)));
+    }
     #[test] fn never_seen_never_cleanup(){let mut g=Gate::default();assert_eq!(g.sample(d(120),2,false,d(120),d(60),true),Decision::StartupUnobserved);}
     #[test] fn reopened_window_resets_grace(){
         let mut g=Gate::default();assert_eq!(g.sample(d(1),3,true,d(120),d(60),true),Decision::Continue);

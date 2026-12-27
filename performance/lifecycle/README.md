@@ -1,4 +1,4 @@
-# EcoLifecycle 0.1 (Windows x64)
+# EcoLifecycle 0.2 (Windows x64)
 A lightweight Rust application-lifecycle pilot. No resident service, scheduled task, registry changes, security changes or shell changes. Use ordinary, non-elevated PowerShell.
 
 - `eco-lifecycle.exe audit`: detects existing processes in the current session and counts those owning visible top-level windows. No-window does not mean idle, orphaned or safe to terminate.
@@ -9,3 +9,6 @@ A lightweight Rust application-lifecycle pilot. No resident service, scheduled t
 - No claim of performance gain until tested on the Dell. Windows CI tests state machine and creates an isolated synthetic parent/child job to test inheritance and cleanup. No real Chrome or CAD process is terminated by CI.
 
 Chrome's own setting for background apps is preferred for normal browsing. Use the Settings > System switch only if not relying on those background tasks.
+
+## 0.2 external opt-in
+`eco-lifecycle.exe watch-cleanup --confirm-external-cleanup "<absolute exe>"` continuously monitors just one selected executable (start from regular user session, Ctrl+C stops). It can enrol visible processes already started outside the supervisor and their observed same-image descendants while a window is visible. It does not enrol unknown residuals that were never observed with a visible ancestor. It revalidates session, user SID, image path, PID and creation time on stable process handles. It requires 60 consecutive quiet seconds (no observed I/O bytes changed, low CPU) with no visible windows and no unverified same-path members. New/unverified processes, unknown samples or activity defer cleanup. Some apps never become quiet and will be left running. Force termination is not graceful and cannot know whether delayed saves, downloads or automation are pending. Do not enrol shared or background-task browsers, CAD sessions with unsaved work, or ECO automation; stop them normally first. The user explicitly chooses cleanup, and the watch has no automatic startup. Tests exercise the gate and identity on synthetic child only; no live browser is terminated in CI.

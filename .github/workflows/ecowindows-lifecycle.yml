@@ -26,6 +26,8 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & $bin self-test
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $bin external-self-test
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Stage verified build
         shell: powershell
         run: |
@@ -35,5 +37,5 @@ jobs:
           "$hash  eco-lifecycle.exe" | Set-Content dist/SHA256SUMS.txt -Encoding ASCII
       - uses: actions/upload-artifact@v4
         with:
-          name: ECOWindows-EcoLifecycle-v0.1-win-x64
+          name: ECOWindows-EcoLifecycle-v0.2-win-x64
           path: dist/
