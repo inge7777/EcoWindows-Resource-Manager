@@ -1,0 +1,52 @@
+name: WinRust isolated desktop candidate
+on:
+  push:
+    paths: ['performance/shell-pilot/**', '.github/workflows/winrust-desktop-pilot.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  candidate:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Parse reversible Explorer preparation
+        shell: powershell
+        run: |
+          $tokens=$null; $errors=$null
+          [System.Management.Automation.Language.Parser]::ParseFile("$PWD/performance/shell-pilot/Prepare-Explorer.ps1",[ref]$tokens,[ref]$errors) | Out-Null
+          if ($errors.Count) { $errors | Format-List; exit 1 }
+      - uses: actions/checkout@v4
+        with:
+          repository: HuhDept/WinRust
+          ref: beaaad326db33bc8de9539b843e2f2372014a1c1
+          path: upstream
+          persist-credentials: false
+      - name: Build only desktop candidates, never launch
+        shell: powershell
+        working-directory: upstream
+        run: |
+          if ((git rev-parse HEAD) -ne 'beaaad326db33bc8de9539b843e2f2372014a1c1') { throw 'Wrong upstream revision' }
+          cargo build --locked --release --target x86_64-pc-windows-msvc -p topbar -p reshell -p rs-shell -p rust-explorer
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Package candidates and license notices
+        shell: powershell
+        run: |
+          New-Item -ItemType Directory pilot | Out-Null
+          $base='upstream/target/x86_64-pc-windows-msvc/release'
+          foreach ($exe in @('topbar.exe','reshell.exe','rs-shell.exe','rust-explorer.exe')) {
+            Copy-Item -LiteralPath (Join-Path $base $exe) -Destination pilot/
+          }
+          Copy-Item upstream/LICENSE-MIT,upstream/LICENSE-APACHE pilot/
+          Copy-Item performance/shell-pilot/* pilot/
+          $files=@(Get-ChildItem pilot -File | ForEach-Object { @{name=$_.Name;sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash} })
+          @{upstreamCommit='beaaad326db33bc8de9539b843e2f2372014a1c1';sourceCommit=$env:GITHUB_SHA;status='NOT ACTIVATED - unsigned compiled candidates';files=$files} | ConvertTo-Json -Depth 5 | Set-Content pilot/manifest.json -Encoding UTF8
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WinRust-desktop-candidate-win-x64
+          path: pilot/
+          retention-days: 30
+          if-no-files-found: error
