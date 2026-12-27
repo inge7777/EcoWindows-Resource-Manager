@@ -8,8 +8,8 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $Root = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'ECOWindowsPerformance'
-$Dest = Join-Path $Root 'v0.2.0'
-$Allowed = @('ResourceManager.exe','eco-search.exe','EcoDiagnostics.ps1','Install-EcoPerformance.ps1','README.txt')
+$Dest = Join-Path $Root 'v0.3.0'
+$Allowed = @('ResourceManager.exe','eco-search.exe','eco-shellcheck.exe','EcoShellReadiness.ps1','EcoDiagnostics.ps1','Install-EcoPerformance.ps1','README.txt')
 function Assert-NoLink([string]$Path) {
     $p = [IO.Path]::GetFullPath($Path)
     while ($p) {
@@ -26,7 +26,7 @@ function Read-Manifest([string]$Folder,[string]$Kind) {
     $mp = Join-Path $Folder 'manifest.json'
     Assert-NoLink $mp
     $m = Get-Content -LiteralPath $mp -Raw | ConvertFrom-Json
-    if ($m.owner -ne 'ECOWindowsPerformance' -or $m.version -ne '0.2.0' -or $m.kind -ne $Kind -or $m.commit -notmatch '^[0-9a-fA-F]{40}$') { throw 'Invalid manifest or incompatible package.' }
+    if ($m.owner -ne 'ECOWindowsPerformance' -or $m.version -ne '0.3.0' -or $m.kind -ne $Kind -or $m.commit -notmatch '^[0-9a-fA-F]{40}$') { throw 'Invalid manifest or incompatible package.' }
     if ($ExpectedCommit -and $m.commit -ne $ExpectedCommit) { throw 'Source commit mismatch.' }
     $seen = @()
     foreach ($f in $m.files) {
@@ -36,7 +36,7 @@ function Read-Manifest([string]$Folder,[string]$Kind) {
         Assert-NoLink $p
         if (-not (Test-Path -LiteralPath $p -PathType Leaf) -or (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash -ne $f.sha256) { throw "Integrity check failed: $($f.name)" }
     }
-    $mandatory = @('EcoDiagnostics.ps1','Install-EcoPerformance.ps1','README.txt')
+    $mandatory = @('eco-shellcheck.exe','EcoShellReadiness.ps1','EcoDiagnostics.ps1','Install-EcoPerformance.ps1','README.txt')
     if ($Kind -eq 'package') { $mandatory = $Allowed }
     elseif (($seen -notcontains 'ResourceManager.exe') -and ($seen -notcontains 'eco-search.exe')) { throw 'No installed module.' }
     foreach ($n in $mandatory) { if ($seen -notcontains $n) { throw "Missing entry: $n" } }
@@ -74,9 +74,9 @@ switch ($Action) {
         [pscustomobject]@{status='Integrity OK';sourceCommit=$m.commit;destination=$Dest;files=$m.files}
     }
     'Recover' {
-        if (-not (Test-Path -LiteralPath $Dest)) { Write-Host 'No v0.2.0 installation.'; break }
+        if (-not (Test-Path -LiteralPath $Dest)) { Write-Host 'No v0.3.0 installation.'; break }
         $null = Read-Manifest $Dest 'installed'
-        $archive = Join-Path $Root ('recovered-v0.2.0-' + [guid]::NewGuid().ToString('N'))
+        $archive = Join-Path $Root ('recovered-v0.3.0-' + [guid]::NewGuid().ToString('N'))
         [IO.Directory]::Move($Dest,$archive)
         Write-Host "Recovered without deleting files: $archive"
     }

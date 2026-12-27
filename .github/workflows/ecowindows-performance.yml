@@ -41,8 +41,9 @@ jobs:
           Copy-Item performance/package/* dist/
           Copy-Item target/x86_64-pc-windows-msvc/release/ResourceManager.exe dist/
           Copy-Item performance/target/x86_64-pc-windows-msvc/release/eco-search.exe dist/
+          Copy-Item performance/target/x86_64-pc-windows-msvc/release/eco-shellcheck.exe dist/
           $f = @(Get-ChildItem dist -File | ForEach-Object { @{name=$_.Name;sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash} })
-          @{owner='ECOWindowsPerformance';version='0.2.0';kind='package';commit=$env:GITHUB_SHA;files=$f} | ConvertTo-Json -Depth 5 | Set-Content dist/manifest.json -Encoding UTF8
+          @{owner='ECOWindowsPerformance';version='0.3.0';kind='package';commit=$env:GITHUB_SHA;files=$f} | ConvertTo-Json -Depth 5 | Set-Content dist/manifest.json -Encoding UTF8
       - name: Test package trust gates, install, smoke test and recover
         shell: powershell
         run: |
@@ -54,18 +55,47 @@ jobs:
           if (-not $rejected) { throw 'Tampered package accepted' }
           ./dist/Install-EcoPerformance.ps1 -Action Install -ExpectedCommit $env:GITHUB_SHA
           ./dist/Install-EcoPerformance.ps1 -Action Verify -ExpectedCommit $env:GITHUB_SHA
-          $p = Join-Path $env:LOCALAPPDATA 'ECOWindowsPerformance/v0.2.0'
+          $p = Join-Path $env:LOCALAPPDATA 'ECOWindowsPerformance/v0.3.0'
           & (Join-Path $p 'ResourceManager.exe')
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & (Join-Path $p 'eco-search.exe') "$PWD/performance/package" 'README'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & (Join-Path $p 'EcoDiagnostics.ps1') -SampleSeconds 1
+          & (Join-Path $p 'EcoShellReadiness.ps1') -Samples 1
           ./dist/Install-EcoPerformance.ps1 -Action Recover -ExpectedCommit $env:GITHUB_SHA
           if (Test-Path $p) { throw 'Recovery failed' }
       - name: Upload portable package
         uses: actions/upload-artifact@v4
         with:
-          name: ECOWindows-Performance-v0.2.0-win-x64
+          name: ECOWindows-Performance-v0.3.0-win-x64
           path: dist/
           if-no-files-found: error
           retention-days: 30
+  upstream_lab:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: HuhDept/WinRust
+          ref: beaaad326db33bc8de9539b843e2f2372014a1c1
+          persist-credentials: false
+      - name: Verify pinned source
+        shell: powershell
+        run: |
+          if ((git rev-parse HEAD) -ne 'beaaad326db33bc8de9539b843e2f2372014a1c1') { throw 'Wrong revision' }
+      - name: Compile candidates only (never install or launch)
+        shell: powershell
+        run: |
+          cargo build --release --locked --target x86_64-pc-windows-msvc -p reshell -p rs-shell
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Record candidate hashes
+        shell: powershell
+        run: |
+          $files = @('target/x86_64-pc-windows-msvc/release/reshell.exe','target/x86_64-pc-windows-msvc/release/rs-shell.exe')
+          @{commit='beaaad326db33bc8de9539b843e2f2372014a1c1';status='compiled-only; not approved or distributed';hashes=@($files | ForEach-Object { Get-FileHash -LiteralPath $_ -Algorithm SHA256 | Select-Object Path,Hash })} | ConvertTo-Json -Depth 5 | Set-Content candidate-hashes.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WinRust-candidate-hashes-only
+          path: candidate-hashes.json
+          if-no-files-found: error
