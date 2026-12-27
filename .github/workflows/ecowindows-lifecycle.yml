@@ -1,0 +1,39 @@
+name: ECOWindows application lifecycle
+on:
+  push:
+    branches: [feature/ecowindows-performance]
+    paths: ['performance/lifecycle/**', '.github/workflows/ecowindows-lifecycle.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test policy and build
+        shell: powershell
+        run: |
+          cargo test --locked --manifest-path performance/lifecycle/Cargo.toml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --release --locked --manifest-path performance/lifecycle/Cargo.toml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Exercise private job with synthetic children
+        shell: powershell
+        run: |
+          $bin = 'performance/lifecycle/target/release/eco-lifecycle.exe'
+          & $bin audit
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $bin self-test
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Stage verified build
+        shell: powershell
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item performance/lifecycle/target/release/eco-lifecycle.exe,performance/lifecycle/README.md dist
+          $hash = (Get-FileHash dist/eco-lifecycle.exe -Algorithm SHA256).Hash
+          "$hash  eco-lifecycle.exe" | Set-Content dist/SHA256SUMS.txt -Encoding ASCII
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ECOWindows-EcoLifecycle-v0.1-win-x64
+          path: dist/
